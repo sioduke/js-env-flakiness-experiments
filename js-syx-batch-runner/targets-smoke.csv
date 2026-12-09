@@ -1,0 +1,2 @@
+target_id,project_type,repository_url,commit_sha,project_directory,test_file,test_runner,runtime_mode,install_command,build_command,test_command,test_count
+smoke-node-001,smoke-project,local,,.,js-syx-batch-runner/smoke/one.test.cjs,node-test,selected-node,,,node --test js-syx-batch-runner/smoke/one.test.cjs,1
