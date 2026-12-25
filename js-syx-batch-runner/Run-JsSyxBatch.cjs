@@ -6,6 +6,9 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
+const applyTargetExecutionAssistance = require('./jquery-karma-timeout-assistance.cjs');
+
+const RUNNER_REVISION = 'v10.3-jquery-karma-timeout-assistance';
 
 function parseArgs(argv) {
   const result = {
@@ -100,7 +103,7 @@ function gitOutput(args, cwd) {
   return result.stdout.trim();
 }
 
-function runCommand(command, cwd, logPath, label) {
+function runCommand(command, cwd, logPath, label, envOverrides = {}) {
   return new Promise((resolve) => {
     const started = performance.now();
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
@@ -112,7 +115,7 @@ function runCommand(command, cwd, logPath, label) {
       cwd,
       shell: true,
       windowsHide: true,
-      env: { ...process.env, CI: process.env.CI || '1' },
+      env: { ...process.env, CI: process.env.CI || '1', ...envOverrides },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let spawnError = null;
@@ -127,11 +130,20 @@ function runCommand(command, cwd, logPath, label) {
     forward(child.stderr, 'stderr');
     child.on('error', (error) => { spawnError = error; });
     child.on('close', (code, signal) => {
-      log.end();
-      const seconds = (performance.now() - started) / 1000;
-      const exitCode = code === null ? 1 : code;
-      console.log(`\n[${label}] exit=${exitCode} elapsed=${seconds.toFixed(3)}s${signal ? ` signal=${signal}` : ''}`);
-      resolve({ seconds, exitCode, signal: signal || '', error: spawnError ? spawnError.message : '' });
+      // Wait until the log stream is fully flushed before resolving. The caller
+      // may inspect the test log to classify known historical harness failures.
+      log.end(() => {
+        const seconds = (performance.now() - started) / 1000;
+        const exitCode = code === null ? 1 : code;
+        console.log(`\n[${label}] exit=${exitCode} elapsed=${seconds.toFixed(3)}s${signal ? ` signal=${signal}` : ''}`);
+        resolve({
+          seconds,
+          exitCode,
+          signal: signal || '',
+          error: spawnError ? spawnError.message : '',
+          logPath,
+        });
+      });
     });
   });
 }
@@ -140,8 +152,58 @@ function roundSeconds(value) {
   return value === null || value === undefined ? null : Number(value.toFixed(3));
 }
 
+/**
+ * Identify only known failures emitted by the historical Node.js test helper.
+ * These are not test assertion failures: older test/common helpers are
+ * incompatible with globals exposed by the selected modern Node.js runtime.
+ *
+ * Do not classify by wording alone. Require a stack reference to either
+ * test/common.js (older Node.js test trees) or test/common/index.js (newer
+ * layout), so unrelated tests that print similar text are not misclassified.
+ */
+function classifyHistoricalHarnessFailure(logPath) {
+  let output;
+  try {
+    output = fs.readFileSync(logPath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const referencesHistoricalCommon = /test[\\/]common(?:[\\/]index)?\.js(?::\d+(?::\d+)?)?/i.test(output);
+  if (!referencesHistoricalCommon) return null;
+
+  // Node.js test revisions use different messages for the same global-list
+  // check: "Unexpected global(s) found:" or "Unknown globals: [...]".
+  const unexpectedGlobals = output.match(/Unexpected global\(s\) found:[^\r\n]*/i);
+  const unknownGlobals = output.match(/Unknown globals?(?: found)?:\s*\[[\s\S]{0,1000}?\]/i)
+    || output.match(/Unknown globals?(?: found)?:[^\r\n]*/i);
+  const globalCheckEvidence = unexpectedGlobals?.[0] || unknownGlobals?.[0] || '';
+  if (globalCheckEvidence) {
+    const evidence = globalCheckEvidence.replace(/\s+/g, ' ').trim();
+    return {
+      status: 'HARNESS_INCOMPATIBLE',
+      category: 'LEGACY_GLOBAL_LEAK_CHECK',
+      message: 'The historical Node.js test/common global-list check rejected globals exposed by the selected runtime. The original helper was left unchanged.',
+      evidence,
+    };
+  }
+
+  if (/No such module:\s*timer_wrap/i.test(output)) {
+    const evidence = output.match(/No such module:\s*timer_wrap/i)?.[0] || '';
+    return {
+      status: 'HARNESS_INCOMPATIBLE',
+      category: 'LEGACY_TEST_HELPER_API_REMOVED',
+      message: 'The historical Node.js test/common helper requires the removed timer_wrap internal binding. No compatibility shim was applied.',
+      evidence,
+    };
+  }
+
+  return null;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  console.log(`Runner revision: ${RUNNER_REVISION}`);
   const manifestPath = path.resolve(args.manifest);
   if (!fs.existsSync(manifestPath)) throw new Error(`Manifest not found: ${manifestPath}`);
   const targets = parseCsv(fs.readFileSync(manifestPath, 'utf8'));
@@ -160,6 +222,7 @@ async function main() {
   fs.mkdirSync(outputRoot, { recursive: true });
   const allResults = [];
   let overallFailure = false;
+  let overallIncomplete = false;
 
   for (const target of selected) {
     const targetId = target.target_id;
@@ -176,6 +239,9 @@ async function main() {
     const cloneDir = path.join(tempDir, 'repo');
     let projectDir = null;
     let failurePhase = '';
+    let failureCategory = '';
+    let failureEvidence = '';
+    let failureLog = '';
     let failureMessage = '';
     let failureExitCode = null;
     const timings = { clone_seconds: 0, checkout_seconds: 0, install_seconds: 0, build_seconds: 0, test_seconds_total: 0 };
@@ -202,12 +268,92 @@ async function main() {
         if (!target.commit_sha || !/^[0-9a-f]{7,40}$/i.test(target.commit_sha)) {
           throw new Error(`CSV line ${target.__line}: commit_sha must be a 7-40 character Git SHA`);
         }
-        const clone = await runCommand(`git clone --no-checkout --quiet ${JSON.stringify(target.repository_url)} ${JSON.stringify(cloneDir)}`, process.cwd(), path.join(resultDir, 'clone.log'), 'clone');
-        timings.clone_seconds = clone.seconds;
-        if (clone.exitCode !== 0) throw Object.assign(new Error(clone.error || 'git clone failed'), { phase: 'clone', exitCode: clone.exitCode });
-        const checkout = await runCommand(`git checkout --detach ${target.commit_sha}`, cloneDir, path.join(resultDir, 'checkout.log'), 'checkout');
+
+        const cloneStrategy = (target.clone_strategy || 'full').trim().toLowerCase();
+        const isShallowCommit = cloneStrategy === 'shallow-commit';
+        if (!['full', 'shallow-commit'].includes(cloneStrategy)) {
+          throw new Error(`CSV line ${target.__line}: unsupported clone_strategy '${target.clone_strategy}'. Use 'full' or 'shallow-commit'.`);
+        }
+
+        if (isShallowCommit) {
+          // Initialize an empty repository and fetch only the requested commit.
+          // The previous v8 runner read clone_strategy from the CSV but did not
+          // act on it, so it downloaded the full Node.js repository history.
+          // This keeps the historical source SHA fixed while avoiding that cost.
+          const cloneSteps = [
+            {
+              command: `git init --quiet ${JSON.stringify(cloneDir)}`,
+              cwd: process.cwd(),
+              log: 'clone-init.log',
+              label: 'git init',
+            },
+            {
+              command: 'git config core.longpaths true',
+              cwd: cloneDir,
+              log: 'clone-config.log',
+              label: 'enable git long paths',
+            },
+            {
+              command: `git remote add origin ${JSON.stringify(target.repository_url)}`,
+              cwd: cloneDir,
+              log: 'clone-remote.log',
+              label: 'add origin',
+            },
+            {
+              command: `git fetch --depth=1 --no-tags --quiet origin ${target.commit_sha}`,
+              cwd: cloneDir,
+              log: 'clone.log',
+              label: 'fetch requested commit (depth=1)',
+            },
+          ];
+          for (const step of cloneSteps) {
+            const result = await runCommand(
+              step.command,
+              step.cwd,
+              path.join(resultDir, step.log),
+              step.label,
+            );
+            timings.clone_seconds += result.seconds;
+            if (result.exitCode !== 0) {
+              throw Object.assign(
+                new Error(result.error || `${step.label} failed`),
+                { phase: 'clone', exitCode: result.exitCode },
+              );
+            }
+          }
+        } else {
+          // Git for Windows disables long-path support by default. Set it only
+          // in this cloned repository; never change the user's global config.
+          const longPathOption = process.platform === 'win32' ? '-c core.longpaths=true ' : '';
+          const clone = await runCommand(
+            `git ${longPathOption}clone --no-checkout --quiet ${JSON.stringify(target.repository_url)} ${JSON.stringify(cloneDir)}`,
+            process.cwd(),
+            path.join(resultDir, 'clone.log'),
+            'clone',
+          );
+          timings.clone_seconds = clone.seconds;
+          if (clone.exitCode !== 0) {
+            throw Object.assign(new Error(clone.error || 'git clone failed'), { phase: 'clone', exitCode: clone.exitCode });
+          }
+          if (process.platform === 'win32') {
+            const config = await runCommand('git config core.longpaths true', cloneDir, path.join(resultDir, 'clone-config.log'), 'enable git long paths');
+            timings.clone_seconds += config.seconds;
+            if (config.exitCode !== 0) {
+              throw Object.assign(new Error(config.error || 'could not enable Git long paths'), { phase: 'clone', exitCode: config.exitCode });
+            }
+          }
+        }
+
+        const checkout = await runCommand(
+          `git checkout --detach ${isShallowCommit ? 'FETCH_HEAD' : target.commit_sha}`,
+          cloneDir,
+          path.join(resultDir, 'checkout.log'),
+          'checkout',
+        );
         timings.checkout_seconds = checkout.seconds;
-        if (checkout.exitCode !== 0) throw Object.assign(new Error(checkout.error || 'git checkout failed'), { phase: 'checkout', exitCode: checkout.exitCode });
+        if (checkout.exitCode !== 0) {
+          throw Object.assign(new Error(checkout.error || 'git checkout failed'), { phase: 'checkout', exitCode: checkout.exitCode });
+        }
         checkedOutSha = gitOutput(['rev-parse', 'HEAD'], cloneDir);
         if (!checkedOutSha.startsWith(target.commit_sha.toLowerCase())) {
           throw new Error(`Checked out SHA mismatch: requested ${target.commit_sha}, got ${checkedOutSha}`);
@@ -232,31 +378,109 @@ async function main() {
       for (const [column, label, timingKey] of phases) {
         const command = target[column];
         if (!command) continue;
-        const result = await runCommand(command, projectDir, path.join(resultDir, `${label}.log`), label);
+        // React's historical phantomjs installer assumes one of TMPDIR, TEMP,
+        // or npm_config_tmp is set before it constructs a temp path. WSL shells
+        // can have all three unset; supply /tmp for this install phase only.
+        // Do not leak this override into build/test commands, where environment
+        // variables are part of the experiment's observed runtime.
+        const phaseEnv = label === 'install' && target.project_type === 'react-browser-test' && process.platform !== 'win32'
+          ? { TMPDIR: process.env.TMPDIR || os.tmpdir() }
+          : {};
+        // npm exec must not run from the Yarn repository itself: its package.json
+        // also identifies the project as yarn@1.1.0, which can make npx/npm exec
+        // resolve the local project instead of exposing the cached CLI on PATH.
+        // Isolate only this historical Yarn bootstrap on Windows. Yarn's --cwd
+        // option keeps the actual install rooted in the checked-out repository.
+        const repositoryUrl = (target.repository_url || '')
+          .replace(/\.git$/i, '')
+          .replace(/\/+$/, '');
+        const normalizedInstallCommand = command.trim().replace(/\s+/g, ' ');
+        const isWindowsYarnBootstrap = label === 'install'
+          && process.platform === 'win32'
+          && /github\.com[:/]yarnpkg\/yarn$/i.test(repositoryUrl)
+          && /^npx --yes yarn@1\.1\.0 install --frozen-lockfile$/i.test(normalizedInstallCommand);
+
+        let commandToRun = command;
+        let commandCwd = projectDir;
+        let isolatedNpmDir = null;
+        if (isWindowsYarnBootstrap) {
+          isolatedNpmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'js-syx-yarn-npm-exec-'));
+          commandCwd = isolatedNpmDir;
+          commandToRun = `npm exec --yes --package=yarn@1.1.0 -- yarn --cwd "${projectDir}" install --frozen-lockfile`;
+          console.log('[install] Running Yarn 1.1.0 through an isolated npm exec directory.');
+        }
+
+        let result;
+        try {
+          result = await runCommand(
+            commandToRun,
+            commandCwd,
+            path.join(resultDir, `${label}.log`),
+            label,
+            phaseEnv,
+          );
+        } finally {
+          if (isolatedNpmDir) {
+            try {
+              fs.rmSync(isolatedNpmDir, { recursive: true, force: true });
+            } catch (cleanupError) {
+              console.warn(`[install] Could not remove temporary npm exec directory ${isolatedNpmDir}: ${cleanupError.message}`);
+            }
+          }
+        }
         timings[timingKey] = result.seconds;
         if (result.exitCode !== 0) throw Object.assign(new Error(result.error || `${label} command failed`), { phase: label, exitCode: result.exitCode });
       }
 
+      applyTargetExecutionAssistance(target, projectDir, resultDir);
       if (!target.test_command) throw new Error('test_command is empty');
       for (let index = 1; index <= repeatCount; index += 1) {
         const logName = `test-${String(index).padStart(3, '0')}.log`;
         const result = await runCommand(target.test_command, projectDir, path.join(resultDir, logName), `test ${index}/${repeatCount}`);
         timings.test_seconds_total += result.seconds;
-        if (result.exitCode !== 0) throw Object.assign(new Error(result.error || `test command failed on repetition ${index}`), { phase: 'test', exitCode: result.exitCode });
+        if (result.exitCode !== 0) {
+          const historicalHarnessFailure = classifyHistoricalHarnessFailure(result.logPath);
+          if (historicalHarnessFailure) {
+            throw Object.assign(new Error(historicalHarnessFailure.message), {
+              phase: 'test',
+              exitCode: result.exitCode,
+              status: historicalHarnessFailure.status,
+              failureCategory: historicalHarnessFailure.category,
+              failureEvidence: historicalHarnessFailure.evidence,
+              failureLog: path.basename(result.logPath),
+            });
+          }
+          throw Object.assign(new Error(result.error || `test command failed on repetition ${index}`), {
+            phase: 'test',
+            exitCode: result.exitCode,
+            status: 'TEST_FAIL',
+            failureCategory: 'UNCLASSIFIED_TEST_COMMAND_EXIT',
+            failureLog: path.basename(result.logPath),
+          });
+        }
       }
     } catch (error) {
-      status = 'ERROR';
       failurePhase = error.phase || 'setup';
+      status = error.status || (failurePhase === 'test' ? 'TEST_FAIL' : 'HARNESS_ERROR');
+      failureCategory = error.failureCategory || `${String(failurePhase).toUpperCase()}_ERROR`;
+      failureEvidence = error.failureEvidence || '';
+      failureLog = error.failureLog || '';
       failureMessage = error.message || String(error);
       failureExitCode = Number.isInteger(error.exitCode) ? error.exitCode : 1;
-      overallFailure = true;
-      console.error(`\n[${targetId}] FAILED during ${failurePhase}: ${failureMessage}`);
+      if (status === 'HARNESS_INCOMPATIBLE') {
+        overallIncomplete = true;
+      } else {
+        overallFailure = true;
+      }
+      console.error(`\n[${targetId}] ${status} during ${failurePhase}: ${failureMessage}`);
+      if (failureEvidence) console.error(`[${targetId}] evidence: ${failureEvidence}`);
     }
 
     const totalSeconds = (performance.now() - totalStarted) / 1000;
     const totalExecutedTests = status === 'SUCCESS' ? repeatCount * testCountPerRun : 0;
     const secondsPerTest = totalExecutedTests > 0 ? timings.test_seconds_total / totalExecutedTests : null;
     const summary = {
+      runner_revision: RUNNER_REVISION,
       started_at: startedAt,
       finished_at: new Date().toISOString(),
       target_id: targetId,
@@ -264,6 +488,8 @@ async function main() {
       test_runner: target.test_runner || '',
       repository_url: target.repository_url,
       requested_commit_sha: target.commit_sha || 'local HEAD',
+      clone_strategy: target.clone_strategy || (localMode ? 'local' : 'full'),
+      shallow_repository: !localMode && fs.existsSync(path.join(cloneDir, '.git', 'shallow')),
       checked_out_commit_sha: checkedOutSha,
       project_directory: target.project_directory || '.',
       host_os: os.type(),
@@ -286,6 +512,9 @@ async function main() {
       total_test_executions: totalExecutedTests,
       status,
       failure_phase: failurePhase,
+      failure_category: failureCategory,
+      failure_evidence: failureEvidence,
+      failure_log: failureLog,
       failure_exit_code: failureExitCode,
       failure_message: failureMessage,
       work_directory_preserved: args.keepWork && !localMode,
@@ -294,12 +523,15 @@ async function main() {
 
     fs.writeFileSync(path.join(resultDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
     const flat = {
+      runner_revision: summary.runner_revision,
       started_at: summary.started_at,
       target_id: summary.target_id,
       project_type: summary.project_type,
       test_runner: summary.test_runner,
       repository_url: summary.repository_url,
       checked_out_commit_sha: summary.checked_out_commit_sha,
+      clone_strategy: summary.clone_strategy,
+      shallow_repository: summary.shallow_repository,
       host_os: summary.host_os,
       host_os_release: summary.host_os_release,
       host_arch: summary.host_arch,
@@ -319,6 +551,8 @@ async function main() {
       total_script_seconds: summary.timings_seconds.total_script_seconds,
       status: summary.status,
       failure_phase: summary.failure_phase,
+      failure_category: summary.failure_category,
+      failure_log: summary.failure_log,
       failure_exit_code: summary.failure_exit_code,
     };
     const resultCsv = `${Object.keys(flat).join(',')}\n${Object.values(flat).map(csvEscape).join(',')}\n`;
@@ -335,10 +569,33 @@ async function main() {
     }
   }
 
-  const indexPath = path.join(outputRoot, `batch-summary-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-  fs.writeFileSync(indexPath, `${JSON.stringify(allResults.map((item) => item.summary), null, 2)}\n`, 'utf8');
+  const stampedName = new Date().toISOString().replace(/[:.]/g, '-');
+  const indexPath = path.join(outputRoot, `batch-summary-${stampedName}.json`);
+  const targetSummaries = allResults.map((item) => item.summary);
+  fs.writeFileSync(indexPath, `${JSON.stringify(targetSummaries, null, 2)}\n`, 'utf8');
+
+  const overallStatus = overallFailure ? 'FAILED' : (overallIncomplete ? 'INCOMPLETE' : 'SUCCESS');
+  const statusCounts = {};
+  for (const summary of targetSummaries) {
+    statusCounts[summary.status] = (statusCounts[summary.status] || 0) + 1;
+  }
+  const batchStatus = {
+    runner_revision: RUNNER_REVISION,
+    finished_at: new Date().toISOString(),
+    overall_status: overallStatus,
+    target_count: targetSummaries.length,
+    status_counts: statusCounts,
+    batch_summary_file: path.basename(indexPath),
+  };
+  const batchStatusPath = path.join(outputRoot, `batch-status-${stampedName}.json`);
+  fs.writeFileSync(batchStatusPath, `${JSON.stringify(batchStatus, null, 2)}\n`, 'utf8');
+
   console.log(`\nBatch summary: ${indexPath}`);
+  console.log(`Batch status : ${overallStatus}`);
+  console.log(`Status report: ${batchStatusPath}`);
+  // Exit codes: 0=SUCCESS, 1=FAILED, 3=INCOMPLETE (only known harness incompatibilities).
   if (overallFailure) process.exitCode = 1;
+  else if (overallIncomplete) process.exitCode = 3;
 }
 
 main().catch((error) => {
