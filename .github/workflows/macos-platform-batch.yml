@@ -115,7 +115,45 @@ jobs:
             --manifest "$JS_PROJECTS_MANIFEST" \
             --repeat "$REPEAT_COUNT" \
             --output-dir "results/macos-node-${NODE_VERSION}/js-projects" \
-            --work-dir ".work/macos-node-${NODE_VERSION}/js-projects"
+            --work-dir ".work/macos-node-${NODE_VERSION}/js-projects" \
+            --keep-work
+
+      - name: Inspect Meteor Dev Bundle runtime
+        if: always()
+        run: |
+          set -euo pipefail
+
+          report="results/macos-node-${NODE_VERSION}/meteor-dev-bundle-runtime.txt"
+          root=".work/macos-node-${NODE_VERSION}/js-projects"
+
+          mkdir -p "$(dirname "$report")"
+          found=0
+
+          while IFS= read -r -d '' node_bin; do
+            found=1
+            {
+              echo "=== Meteor Dev Bundle ==="
+              echo "Node binary: $node_bin"
+              echo "Bundle version:"
+              cat "$(dirname "$(dirname "$node_bin")")/.bundle_version.txt"
+
+              echo "Runtime information:"
+              "$node_bin" -p 'JSON.stringify({
+                node: process.version,
+                versions: process.versions,
+                platform: process.platform,
+                arch: process.arch,
+                ecdhCurve: require("tls").DEFAULT_ECDH_CURVE || null
+              }, null, 2)'
+            } 2>&1 | tee -a "$report"
+          done < <(
+            find "$root" -type f \
+              -path '*/repo/dev_bundle/bin/node' -print0
+          )
+
+          if [[ "$found" -eq 0 ]]; then
+            echo "No Meteor Dev Bundle Node binary found." | tee "$report"
+          fi
 
       - name: Write target status summary
         if: always()
