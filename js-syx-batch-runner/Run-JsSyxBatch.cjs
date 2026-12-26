@@ -92,12 +92,11 @@ function csvEscape(value) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-function quoteNodeOptionsArgument(value) {
-  // NODE_OPTIONS uses its own argument parser. Keep the path as one argument
-  // and use forward slashes so Windows drive paths do not need backslash
-  // escaping in that parser.
-  const normalized = String(value).replace(/\\/g, '/').replace(/"/g, '\\"');
-  return `"${normalized}"`;
+function nodeOptionsPathArgument(value) {
+  // Node.js 8's NODE_OPTIONS parser does not remove shell-style quotes. Pass
+  // the path as a bare argument, as required by the bundled Meteor runtime.
+  // Use forward slashes so Windows drive paths remain valid without escaping.
+  return String(value).replace(/\\/g, '/');
 }
 
 function safeName(value) {
@@ -429,7 +428,13 @@ async function main() {
         // The preload itself changes the default only inside Node.js 8 so the
         // selected host Node.js used by the manifest wrapper is left unchanged.
         if (label === 'install' && meteorTlsPreloadPath) {
-          const preloadArgument = quoteNodeOptionsArgument(meteorTlsPreloadPath);
+          const preloadArgument = nodeOptionsPathArgument(meteorTlsPreloadPath);
+          if (/\\s/.test(preloadArgument)) {
+            throw Object.assign(
+              new Error('Meteor TLS preload path contains whitespace; Node.js 8 NODE_OPTIONS cannot parse quoted paths. Use a work directory without spaces.'),
+              { phase: 'install', exitCode: 1 },
+            );
+          }
           const requireOption = `--require ${preloadArgument}`;
           phaseEnv.NODE_OPTIONS = [process.env.NODE_OPTIONS, requireOption].filter(Boolean).join(' ');
           console.log('[install] Applying Meteor Dev Bundle TLS ECDH curve assistance during install only.');
