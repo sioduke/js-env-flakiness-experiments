@@ -106,7 +106,7 @@ jobs:
             --output-dir "results/macos-node-${NODE_VERSION}/node-core" \
             --work-dir ".work/macos-node-${NODE_VERSION}/node-core"
 
-            - name: Run JavaScript project targets
+      - name: Run JavaScript project targets
         id: js_projects
         if: always()
         continue-on-error: true
