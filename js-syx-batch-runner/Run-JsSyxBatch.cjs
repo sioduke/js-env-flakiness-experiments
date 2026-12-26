@@ -8,7 +8,16 @@ const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const applyTargetExecutionAssistance = require('./jquery-karma-timeout-assistance.cjs');
 
-const RUNNER_REVISION = 'v10.3-jquery-karma-timeout-assistance';
+const RUNNER_REVISION = 'v10.4-batch-repo-root-command-expansion';
+
+// The runner lives in <repository>/js-syx-batch-runner.
+// Resolve from __dirname so this works regardless of the caller's cwd.
+const BATCH_REPO_ROOT = path.resolve(__dirname, '..').replace(/\\/g, '/');
+
+function resolveCommandTemplate(command) {
+  if (!command) return '';
+  return String(command).replace(/\{BATCH_REPO_ROOT\}/g, BATCH_REPO_ROOT);
+}
 
 function parseArgs(argv) {
   const result = {
@@ -376,7 +385,7 @@ async function main() {
         ['build_command', 'build', 'build_seconds'],
       ];
       for (const [column, label, timingKey] of phases) {
-        const command = target[column];
+        const command = resolveCommandTemplate(target[column]);
         if (!command) continue;
         // React's historical phantomjs installer assumes one of TMPDIR, TEMP,
         // or npm_config_tmp is set before it constructs a temp path. WSL shells
@@ -436,7 +445,8 @@ async function main() {
       if (!target.test_command) throw new Error('test_command is empty');
       for (let index = 1; index <= repeatCount; index += 1) {
         const logName = `test-${String(index).padStart(3, '0')}.log`;
-        const result = await runCommand(target.test_command, projectDir, path.join(resultDir, logName), `test ${index}/${repeatCount}`);
+        const testCommand = resolveCommandTemplate(target.test_command);
+        const result = await runCommand(testCommand, projectDir, path.join(resultDir, logName), `test ${index}/${repeatCount}`);
         timings.test_seconds_total += result.seconds;
         if (result.exitCode !== 0) {
           const historicalHarnessFailure = classifyHistoricalHarnessFailure(result.logPath);
