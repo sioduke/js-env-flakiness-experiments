@@ -8,7 +8,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const applyTargetExecutionAssistance = require('./jquery-karma-timeout-assistance.cjs');
 
-const RUNNER_REVISION = 'v10.3-jquery-karma-timeout-assistance';
+const RUNNER_REVISION = 'v10.4-meteor-tls-install-assistance';
 
 function parseArgs(argv) {
   const result = {
@@ -90,6 +90,14 @@ function parseCsv(source) {
 function csvEscape(value) {
   const text = value === null || value === undefined ? '' : String(value);
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function quoteNodeOptionsArgument(value) {
+  // NODE_OPTIONS uses its own argument parser. Keep the path as one argument
+  // and use forward slashes so Windows drive paths do not need backslash
+  // escaping in that parser.
+  const normalized = String(value).replace(/\\/g, '/').replace(/"/g, '\\"');
+  return `"${normalized}"`;
 }
 
 function safeName(value) {
@@ -237,6 +245,17 @@ async function main() {
     fs.mkdirSync(workRoot, { recursive: true });
     const tempDir = fs.mkdtempSync(path.join(workRoot, `${safeName(targetId)}-`));
     const cloneDir = path.join(tempDir, 'repo');
+    const isMeteorToolSelfTest = target.project_type === 'meteor-tool-self-test';
+    const meteorTlsPreloadPath = isMeteorToolSelfTest
+      ? path.join(tempDir, 'meteor-tls-ecdh-preload.js')
+      : '';
+    const setupAssistance = isMeteorToolSelfTest ? {
+      type: 'METEOR_TLS_ECDH_CURVE_OVERRIDE',
+      scope: 'install_phase_only',
+      applies_to_node_major: 8,
+      ecdh_curve: 'prime256v1:secp384r1',
+      preload_file: path.basename(meteorTlsPreloadPath),
+    } : null;
     let projectDir = null;
     let failurePhase = '';
     let failureCategory = '';
@@ -258,6 +277,22 @@ async function main() {
     let status = 'SUCCESS';
 
     try {
+      if (meteorTlsPreloadPath) {
+        const preloadSource = [
+          "'use strict';",
+          "",
+          "var tls = require('tls');",
+          "var nodeMajor = Number(process.versions.node.split('.')[0]);",
+          "if (nodeMajor === 8) {",
+          "  tls.DEFAULT_ECDH_CURVE = 'prime256v1:secp384r1';",
+          "  console.error('[js-syx Meteor TLS assistance] node=' + process.version +",
+          "    ' DEFAULT_ECDH_CURVE=' + tls.DEFAULT_ECDH_CURVE);",
+          "}",
+          "",
+        ].join('\\n');
+        fs.writeFileSync(meteorTlsPreloadPath, preloadSource, 'utf8');
+      }
+
       if (localMode) {
         hostPath = process.cwd();
         checkedOutSha = gitOutput(['rev-parse', 'HEAD'], hostPath);
@@ -383,9 +418,22 @@ async function main() {
         // can have all three unset; supply /tmp for this install phase only.
         // Do not leak this override into build/test commands, where environment
         // variables are part of the experiment's observed runtime.
-        const phaseEnv = label === 'install' && target.project_type === 'react-browser-test' && process.platform !== 'win32'
-          ? { TMPDIR: process.env.TMPDIR || os.tmpdir() }
-          : {};
+        const phaseEnv = {};
+        if (label === 'install' && target.project_type === 'react-browser-test' && process.platform !== 'win32') {
+          phaseEnv.TMPDIR = process.env.TMPDIR || os.tmpdir();
+        }
+        // Meteor's historical Dev Bundle uses Node.js 8.16.2. Its default
+        // prime256v1 ECDH curve fails against the current warehouse endpoint;
+        // the verified prime256v1:secp384r1 list succeeds. Apply this only to
+        // the Meteor install command (--get-ready), never to test execution.
+        // The preload itself changes the default only inside Node.js 8 so the
+        // selected host Node.js used by the manifest wrapper is left unchanged.
+        if (label === 'install' && meteorTlsPreloadPath) {
+          const preloadArgument = quoteNodeOptionsArgument(meteorTlsPreloadPath);
+          const requireOption = `--require ${preloadArgument}`;
+          phaseEnv.NODE_OPTIONS = [process.env.NODE_OPTIONS, requireOption].filter(Boolean).join(' ');
+          console.log('[install] Applying Meteor Dev Bundle TLS ECDH curve assistance during install only.');
+        }
         // npm exec must not run from the Yarn repository itself: its package.json
         // also identifies the project as yarn@1.1.0, which can make npx/npm exec
         // resolve the local project instead of exposing the cached CLI on PATH.
@@ -492,6 +540,7 @@ async function main() {
       shallow_repository: !localMode && fs.existsSync(path.join(cloneDir, '.git', 'shallow')),
       checked_out_commit_sha: checkedOutSha,
       project_directory: target.project_directory || '.',
+      setup_assistance: setupAssistance,
       host_os: os.type(),
       host_os_release: os.release(),
       host_arch: os.arch(),
@@ -531,6 +580,9 @@ async function main() {
       repository_url: summary.repository_url,
       checked_out_commit_sha: summary.checked_out_commit_sha,
       clone_strategy: summary.clone_strategy,
+      setup_assistance_type: summary.setup_assistance?.type || '',
+      setup_assistance_scope: summary.setup_assistance?.scope || '',
+      setup_assistance_ecdh_curve: summary.setup_assistance?.ecdh_curve || '',
       shallow_repository: summary.shallow_repository,
       host_os: summary.host_os,
       host_os_release: summary.host_os_release,
