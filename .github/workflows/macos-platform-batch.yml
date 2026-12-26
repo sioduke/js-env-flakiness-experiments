@@ -106,16 +106,24 @@ jobs:
             --output-dir "results/macos-node-${NODE_VERSION}/node-core" \
             --work-dir ".work/macos-node-${NODE_VERSION}/node-core"
 
-      - name: Run JavaScript project targets
+            - name: Run JavaScript project targets
         id: js_projects
         if: always()
         continue-on-error: true
         run: |
+          set -euo pipefail
+
+          # Use a short temporary path to reduce nested repository path length.
+          JS_WORK_DIR="${RUNNER_TEMP}/js-syx-js-${NODE_VERSION}"
+          mkdir -p "$JS_WORK_DIR"
+
+          echo "JavaScript project work directory: $JS_WORK_DIR"
+
           node "$BATCH_RUNNER" \
             --manifest "$JS_PROJECTS_MANIFEST" \
             --repeat "$REPEAT_COUNT" \
             --output-dir "results/macos-node-${NODE_VERSION}/js-projects" \
-            --work-dir ".work/macos-node-${NODE_VERSION}/js-projects"
+            --work-dir "$JS_WORK_DIR"
 
       - name: Write target status summary
         if: always()
