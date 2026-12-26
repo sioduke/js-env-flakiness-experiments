@@ -289,7 +289,7 @@ async function main() {
           "    ' DEFAULT_ECDH_CURVE=' + tls.DEFAULT_ECDH_CURVE);",
           "}",
           "",
-        ].join('\\n');
+        ].join('\n');
         fs.writeFileSync(meteorTlsPreloadPath, preloadSource, 'utf8');
       }
 
