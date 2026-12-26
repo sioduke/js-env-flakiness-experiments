@@ -8,7 +8,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const applyTargetExecutionAssistance = require('./jquery-karma-timeout-assistance.cjs');
 
-const RUNNER_REVISION = 'v10.4-meteor-tls-install-assistance';
+const RUNNER_REVISION = 'v10.5-meteor-tls-install-and-test-assistance';
 
 function parseArgs(argv) {
   const result = {
@@ -97,6 +97,20 @@ function nodeOptionsPathArgument(value) {
   // the path as a bare argument, as required by the bundled Meteor runtime.
   // Use forward slashes so Windows drive paths remain valid without escaping.
   return String(value).replace(/\\/g, '/');
+}
+
+function meteorTlsEnvOverrides(preloadPath, phase) {
+  const preloadArgument = nodeOptionsPathArgument(preloadPath);
+  if (/\\s/.test(preloadArgument)) {
+    throw Object.assign(
+      new Error('Meteor TLS preload path contains whitespace; Node.js 8 NODE_OPTIONS cannot parse quoted paths. Use a work directory without spaces.'),
+      { phase, exitCode: 1 },
+    );
+  }
+  const requireOption = '--require ' + preloadArgument;
+  return {
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, requireOption].filter(Boolean).join(' '),
+  };
 }
 
 function safeName(value) {
@@ -250,7 +264,7 @@ async function main() {
       : '';
     const setupAssistance = isMeteorToolSelfTest ? {
       type: 'METEOR_TLS_ECDH_CURVE_OVERRIDE',
-      scope: 'install_phase_only',
+      scope: 'install_and_test_phases',
       applies_to_node_major: 8,
       ecdh_curve: 'prime256v1:secp384r1',
       preload_file: path.basename(meteorTlsPreloadPath),
@@ -423,21 +437,14 @@ async function main() {
         }
         // Meteor's historical Dev Bundle uses Node.js 8.16.2. Its default
         // prime256v1 ECDH curve fails against the current warehouse endpoint;
-        // the verified prime256v1:secp384r1 list succeeds. Apply this only to
-        // the Meteor install command (--get-ready), never to test execution.
-        // The preload itself changes the default only inside Node.js 8 so the
-        // selected host Node.js used by the manifest wrapper is left unchanged.
+        // the verified prime256v1:secp384r1 list succeeds. The same legacy
+        // runtime also downloads package archives while self-test initializes
+        // its fixture project, so apply the preload to install and test phases.
+        // The preload changes the default only inside Node.js 8; the selected
+        // host Node.js used by the manifest wrapper is left unchanged.
         if (label === 'install' && meteorTlsPreloadPath) {
-          const preloadArgument = nodeOptionsPathArgument(meteorTlsPreloadPath);
-          if (/\\s/.test(preloadArgument)) {
-            throw Object.assign(
-              new Error('Meteor TLS preload path contains whitespace; Node.js 8 NODE_OPTIONS cannot parse quoted paths. Use a work directory without spaces.'),
-              { phase: 'install', exitCode: 1 },
-            );
-          }
-          const requireOption = `--require ${preloadArgument}`;
-          phaseEnv.NODE_OPTIONS = [process.env.NODE_OPTIONS, requireOption].filter(Boolean).join(' ');
-          console.log('[install] Applying Meteor Dev Bundle TLS ECDH curve assistance during install only.');
+          Object.assign(phaseEnv, meteorTlsEnvOverrides(meteorTlsPreloadPath, label));
+          console.log('[install] Applying Meteor Dev Bundle TLS ECDH curve assistance during dependency setup.');
         }
         // npm exec must not run from the Yarn repository itself: its package.json
         // also identifies the project as yarn@1.1.0, which can make npx/npm exec
@@ -489,7 +496,19 @@ async function main() {
       if (!target.test_command) throw new Error('test_command is empty');
       for (let index = 1; index <= repeatCount; index += 1) {
         const logName = `test-${String(index).padStart(3, '0')}.log`;
-        const result = await runCommand(target.test_command, projectDir, path.join(resultDir, logName), `test ${index}/${repeatCount}`);
+        const testEnv = meteorTlsPreloadPath
+          ? meteorTlsEnvOverrides(meteorTlsPreloadPath, 'test')
+          : {};
+        if (meteorTlsPreloadPath) {
+          console.log(`[test ${index}/${repeatCount}] Applying Meteor Dev Bundle TLS ECDH curve assistance during self-test.`);
+        }
+        const result = await runCommand(
+          target.test_command,
+          projectDir,
+          path.join(resultDir, logName),
+          `test ${index}/${repeatCount}`,
+          testEnv,
+        );
         timings.test_seconds_total += result.seconds;
         if (result.exitCode !== 0) {
           const historicalHarnessFailure = classifyHistoricalHarnessFailure(result.logPath);
