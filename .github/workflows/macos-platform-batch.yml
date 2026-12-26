@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       repeat_count:
-        description: Number of test-command repetitions per target (start with 1)
+        description: Number of test-command repetitions per target (main experiment)
         required: true
         type: choice
         default: '1'
@@ -12,6 +12,7 @@ on:
           - '1'
           - '3'
           - '5'
+          - '10'
 
 permissions:
   contents: read
