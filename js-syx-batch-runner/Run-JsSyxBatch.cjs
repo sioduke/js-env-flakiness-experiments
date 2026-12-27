@@ -8,7 +8,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const applyTargetExecutionAssistance = require('./jquery-karma-timeout-assistance.cjs');
 
-const RUNNER_REVISION = 'v10.5-meteor-tls-install-and-test-assistance';
+const RUNNER_REVISION = 'v10.6-meteor-windows-setup-cache-and-repeat-results';
 
 function parseArgs(argv) {
   const result = {
@@ -268,6 +268,10 @@ async function main() {
       applies_to_node_major: 8,
       ecdh_curve: 'prime256v1:secp384r1',
       preload_file: path.basename(meteorTlsPreloadPath),
+      meteor_optimistic_caching: {
+        install: process.platform === 'win32' ? 'disabled' : 'default',
+        test: 'default',
+      },
     } : null;
     let projectDir = null;
     let failurePhase = '';
@@ -288,6 +292,7 @@ async function main() {
     let checkedOutSha = '';
     let hostPath = '';
     let status = 'SUCCESS';
+    const testAttempts = [];
 
     try {
       if (meteorTlsPreloadPath) {
@@ -442,6 +447,14 @@ async function main() {
         // its fixture project, so apply the preload to install and test phases.
         // The preload changes the default only inside Node.js 8; the selected
         // host Node.js used by the manifest wrapper is left unchanged.
+        if (
+          label === 'install' &&
+          isMeteorToolSelfTest &&
+          process.platform === 'win32'
+        ) {
+          phaseEnv.METEOR_DISABLE_OPTIMISTIC_CACHING = '1';
+          console.log('[install] Disabling Meteor optimistic caching for Windows setup only.');
+        }
         if (label === 'install' && meteorTlsPreloadPath) {
           Object.assign(phaseEnv, meteorTlsEnvOverrides(meteorTlsPreloadPath, label));
           console.log('[install] Applying Meteor Dev Bundle TLS ECDH curve assistance during dependency setup.');
@@ -499,6 +512,11 @@ async function main() {
         const testEnv = meteorTlsPreloadPath
           ? meteorTlsEnvOverrides(meteorTlsPreloadPath, 'test')
           : {};
+        if (isMeteorToolSelfTest) {
+          // The setup-only Windows workaround must not alter the test phase.
+          // An empty value ensures an inherited "1" does not disable caching.
+          testEnv.METEOR_DISABLE_OPTIMISTIC_CACHING = '';
+        }
         if (meteorTlsPreloadPath) {
           console.log(`[test ${index}/${repeatCount}] Applying Meteor Dev Bundle TLS ECDH curve assistance during self-test.`);
         }
@@ -510,26 +528,57 @@ async function main() {
           testEnv,
         );
         timings.test_seconds_total += result.seconds;
-        if (result.exitCode !== 0) {
-          const historicalHarnessFailure = classifyHistoricalHarnessFailure(result.logPath);
-          if (historicalHarnessFailure) {
-            throw Object.assign(new Error(historicalHarnessFailure.message), {
-              phase: 'test',
-              exitCode: result.exitCode,
-              status: historicalHarnessFailure.status,
-              failureCategory: historicalHarnessFailure.category,
-              failureEvidence: historicalHarnessFailure.evidence,
-              failureLog: path.basename(result.logPath),
-            });
-          }
-          throw Object.assign(new Error(result.error || `test command failed on repetition ${index}`), {
+
+        const historicalHarnessFailure = result.exitCode !== 0
+          ? classifyHistoricalHarnessFailure(result.logPath)
+          : null;
+        const attemptStatus = result.exitCode === 0
+          ? 'PASS'
+          : (historicalHarnessFailure
+            ? historicalHarnessFailure.status
+            : 'TEST_FAIL');
+        const attempt = {
+          repetition: index,
+          status: attemptStatus,
+          exit_code: result.exitCode,
+          signal: result.signal || '',
+          elapsed_seconds: roundSeconds(result.seconds),
+          log_file: logName,
+          failure_category: historicalHarnessFailure?.category
+            || (result.exitCode !== 0 ? 'UNCLASSIFIED_TEST_COMMAND_EXIT' : ''),
+          failure_evidence: historicalHarnessFailure?.evidence || '',
+          failure_message: historicalHarnessFailure?.message
+            || (result.exitCode !== 0
+              ? (result.error || `test command failed on repetition ${index}`)
+              : ''),
+        };
+        testAttempts.push(attempt);
+
+        console.log(
+          `[test ${index}/${repeatCount}] result=${attempt.status} exit=${attempt.exit_code}`
+        );
+      }
+
+      const firstTestFailure = testAttempts.find(attempt => attempt.status === 'TEST_FAIL');
+      const firstHarnessIncompatibility = testAttempts.find(
+        attempt => attempt.status === 'HARNESS_INCOMPATIBLE'
+      );
+      if (firstHarnessIncompatibility) {
+        overallIncomplete = true;
+      }
+      const primaryTestFailure = firstTestFailure || firstHarnessIncompatibility;
+      if (primaryTestFailure) {
+        throw Object.assign(
+          new Error(primaryTestFailure.failure_message || 'One or more test repetitions did not pass.'),
+          {
             phase: 'test',
-            exitCode: result.exitCode,
-            status: 'TEST_FAIL',
-            failureCategory: 'UNCLASSIFIED_TEST_COMMAND_EXIT',
-            failureLog: path.basename(result.logPath),
-          });
-        }
+            exitCode: primaryTestFailure.exit_code,
+            status: primaryTestFailure.status,
+            failureCategory: primaryTestFailure.failure_category,
+            failureEvidence: primaryTestFailure.failure_evidence,
+            failureLog: primaryTestFailure.log_file,
+          },
+        );
       }
     } catch (error) {
       failurePhase = error.phase || 'setup';
@@ -549,7 +598,13 @@ async function main() {
     }
 
     const totalSeconds = (performance.now() - totalStarted) / 1000;
-    const totalExecutedTests = status === 'SUCCESS' ? repeatCount * testCountPerRun : 0;
+    const testRepeatPassed = testAttempts.filter(attempt => attempt.status === 'PASS').length;
+    const testRepeatFailed = testAttempts.filter(attempt => attempt.status === 'TEST_FAIL').length;
+    const testRepeatIncompatible = testAttempts.filter(
+      attempt => attempt.status === 'HARNESS_INCOMPATIBLE'
+    ).length;
+    const testRepeatNotPassed = testAttempts.length - testRepeatPassed;
+    const totalExecutedTests = testAttempts.length * testCountPerRun;
     const secondsPerTest = totalExecutedTests > 0 ? timings.test_seconds_total / totalExecutedTests : null;
     const summary = {
       runner_revision: RUNNER_REVISION,
@@ -582,6 +637,11 @@ async function main() {
       },
       test_repeat_count: repeatCount,
       test_count_per_run: testCountPerRun,
+      test_attempts: testAttempts,
+      test_repeat_passed: testRepeatPassed,
+      test_repeat_failed: testRepeatFailed,
+      test_repeat_incompatible: testRepeatIncompatible,
+      test_repeat_not_passed: testRepeatNotPassed,
       total_test_executions: totalExecutedTests,
       status,
       failure_phase: failurePhase,
@@ -607,6 +667,8 @@ async function main() {
       setup_assistance_type: summary.setup_assistance?.type || '',
       setup_assistance_scope: summary.setup_assistance?.scope || '',
       setup_assistance_ecdh_curve: summary.setup_assistance?.ecdh_curve || '',
+      setup_assistance_meteor_optimistic_caching_install: summary.setup_assistance?.meteor_optimistic_caching?.install || '',
+      setup_assistance_meteor_optimistic_caching_test: summary.setup_assistance?.meteor_optimistic_caching?.test || '',
       shallow_repository: summary.shallow_repository,
       host_os: summary.host_os,
       host_os_release: summary.host_os_release,
@@ -623,6 +685,10 @@ async function main() {
       average_seconds_per_test: summary.timings_seconds.average_seconds_per_test,
       test_repeat_count: summary.test_repeat_count,
       test_count_per_run: summary.test_count_per_run,
+      test_repeat_passed: summary.test_repeat_passed,
+      test_repeat_failed: summary.test_repeat_failed,
+      test_repeat_incompatible: summary.test_repeat_incompatible,
+      test_repeat_not_passed: summary.test_repeat_not_passed,
       total_test_executions: summary.total_test_executions,
       total_script_seconds: summary.timings_seconds.total_script_seconds,
       status: summary.status,
